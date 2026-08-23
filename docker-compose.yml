@@ -1,0 +1,177 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+services:
+  # Verify Docker VM has enough memory for the full stack
+  check-resources:
+    image: alpine:latest
+    container_name: check-resources
+    entrypoint: /bin/sh
+    command:
+      - "-c"
+      - |
+        total_kb=$$(awk '/MemTotal/ {print $$2}' /proc/meminfo)
+        total_gb=$$((total_kb / 1024 / 1024))
+        required_gb=16
+        echo "Docker VM memory: $${total_gb} GB ($${total_kb} kB)"
+        if [ "$$total_gb" -lt "$$required_gb" ]; then
+          echo "WARNING: At least $${required_gb} GB recommended."
+          echo "Increase memory in Docker Desktop > Settings > Resources."
+          echo "Continuing anyway — some services may run out of memory."
+        else
+          echo "Memory check passed."
+        fi
+    networks:
+      - iceberg-net
+
+  # RustFS - S3-compatible object storage
+  rustfs:
+    image: rustfs/rustfs:1.0.0-beta.8
+    ports:
+      - "9000:9000" # S3 API port
+      - "9001:9001" # Console port
+    volumes:
+        - ./data/rustfs/data:/data
+    environment:
+      RUSTFS_ACCESS_KEY: admin
+      RUSTFS_SECRET_KEY: password
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://127.0.0.1:9000/health && curl --fail http://127.0.0.1:9001/rustfs/console/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - iceberg-net
+
+
+  # Polaris Iceberg REST Catalog (following official Apache guide)
+  polaris:
+    image: apache/polaris:latest
+    container_name: polaris-catalog
+    ports:
+      - "8181:8181"
+      - "5005:5005"
+    environment:
+      JAVA_DEBUG: "true"
+      JAVA_DEBUG_PORT: "*:5005"
+      AWS_REGION: us-west-2
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      # Bootstrap credentials: REALM,CLIENT_ID,CLIENT_SECRET
+      POLARIS_BOOTSTRAP_CREDENTIALS: "POLARIS,root,s3cr3t"
+      polaris.realm-context.realms: "POLARIS"
+      quarkus.otel.sdk.disabled: "true"
+    volumes:
+      - ./data/polaris:/var/polaris
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    networks:
+      - iceberg-net
+    healthcheck:
+      test: ["CMD", "curl", "http://localhost:8182/q/health"]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 10s
+
+  # Setup RustFS bucket
+  setup_bucket:
+    image: amazon/aws-cli:2.36.24
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_ENDPOINT_URL: http://rustfs:9000
+    entrypoint: "/bin/sh"
+    command:
+      - "-c"
+      - >-
+        echo Creating RustFS bucket... &&
+        aws s3 mb s3://warehouse &&
+        aws s3 ls &&
+        echo Bucket setup complete.
+    networks:
+      - iceberg-net
+
+  # Setup Polaris catalog
+  polaris-setup:
+    image: alpine/curl
+    container_name: setup-polaris
+    depends_on:
+      polaris:
+        condition: service_healthy
+    environment:
+      - CLIENT_ID=root
+      - CLIENT_SECRET=s3cr3t
+      - S3_ENDPOINT=${S3_ENDPOINT:-http://localhost:9000}
+    volumes:
+      - ./polaris:/setup
+    entrypoint: "/bin/sh"
+    command:
+      - "-c"
+      - >-
+        apk add --no-cache jq;
+        chmod +x /setup/*.sh;
+        /setup/bootstrap-catalog.sh;
+    networks:
+      - iceberg-net
+
+  # Jupyter Notebook with PySpark and Iceberg (Spark Connect architecture)
+  jupyter:
+    image: quay.io/jupyter/pyspark-notebook:spark-${SPARK_VERSION}
+    container_name: jupyter-spark
+    ports:
+      - "8888:8888"
+      - "4040:4040"
+      - "15002:15002"
+    depends_on:
+      check-resources:
+        condition: service_completed_successfully
+    environment:
+      - JUPYTER_ENABLE_LAB=yes
+      - SPARK_REMOTE=sc://localhost:15002
+      - POLARIS_URI=http://polaris:8181
+      - ICEBERG_VERSION=${ICEBERG_VERSION}
+      - AWS_SDK_VERSION=${AWS_SDK_VERSION}
+      - POLARIS_CLIENT_ID=${POLARIS_CLIENT_ID}
+      - POLARIS_CLIENT_SECRET=${POLARIS_CLIENT_SECRET}
+      - AWS_REGION=us-west-2
+    volumes:
+      - ./notebooks:/home/jovyan/work
+      - ./data/jupyter:/data/jupyter
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        pip install --quiet pyiceberg[pyarrow,pandas] polars[all] duckdb sqlalchemy matplotlib seaborn requests boto3
+        exec jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --NotebookApp.token='' --NotebookApp.password='' --NotebookApp.allow_origin='*'
+    networks:
+      - iceberg-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8888/api"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+
+networks:
+  iceberg-net:
+    driver: bridge
